@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional, Tuple
 
+import json
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -25,12 +27,16 @@ NIH14_CLASSES: List[str] = [
     "Pneumothorax",
 ]
 
+# Default thresholds can be tuned per deployment; start with 0.5
+NIH14_DEFAULT_THRESHOLDS: List[float] = [0.5] * len(NIH14_CLASSES)
+
 
 class DenseNetChestXRayModel(nn.Module):
     """
     DenseNet-based multi-label classifier for NIH ChestX-ray14.
     - Multi-label probabilities via sigmoid
     - Grad-CAM heatmaps for visual explanation
+    - Supports loading NIH14 pretrained weights and per-class thresholds
     """
 
     def __init__(
@@ -41,12 +47,14 @@ class DenseNetChestXRayModel(nn.Module):
         in_channels: int = 3,
         class_names: Optional[List[str]] = None,
         freeze_backbone: bool = False,
+        thresholds: Optional[List[float]] = None,
     ) -> None:
         super().__init__()
         self.num_classes = num_classes
         self.class_names = class_names or NIH14_CLASSES[:num_classes]
         self.model_variant = model_variant
         self.in_channels = in_channels
+        self.thresholds: List[float] = (thresholds or NIH14_DEFAULT_THRESHOLDS)[:num_classes]
 
         # Select weights handle per variant
         weights = None
@@ -128,6 +136,43 @@ class DenseNetChestXRayModel(nn.Module):
     @torch.inference_mode()
     def predict_proba(self, x: torch.Tensor) -> torch.Tensor:
         return torch.sigmoid(self.forward(x))
+
+    @torch.inference_mode()
+    def predict_labels(self, x: torch.Tensor, thresholds: Optional[List[float]] = None) -> torch.Tensor:
+        probs = self.predict_proba(x)
+        th = torch.tensor(thresholds or self.thresholds, device=probs.device, dtype=probs.dtype)
+        return (probs >= th).to(torch.uint8)
+
+    def load_nih14_weights(self, weights_path: str, strict: bool = False) -> None:
+        ckpt = torch.load(weights_path, map_location="cpu")
+        state = ckpt.get("state_dict", ckpt)
+        self.load_state_dict(state, strict=strict)
+        loaded_classes = ckpt.get("class_names")
+        if loaded_classes:
+            self.class_names = list(loaded_classes)[: self.num_classes]
+        loaded_thresholds = ckpt.get("thresholds") or ckpt.get("class_thresholds")
+        if loaded_thresholds:
+            self.thresholds = list(loaded_thresholds)[: self.num_classes]
+
+    @classmethod
+    def from_pretrained_nih14(
+        cls,
+        weights_path: str,
+        model_variant: str = "densenet121",
+        in_channels: int = 3,
+        thresholds_path: Optional[str] = None,
+    ) -> "DenseNetChestXRayModel":
+        thresholds = None
+        if thresholds_path and os.path.isfile(thresholds_path):
+            try:
+                with open(thresholds_path, "r") as f:
+                    thresholds = json.load(f)
+            except Exception:
+                thresholds = None
+        model = cls(model_variant=model_variant, pretrained=False, in_channels=in_channels, thresholds=thresholds)
+        model.load_nih14_weights(weights_path, strict=False)
+        model.eval()
+        return model
 
     def _find_module_by_name(self, module: nn.Module, name: str) -> nn.Module:
         current: nn.Module = module
